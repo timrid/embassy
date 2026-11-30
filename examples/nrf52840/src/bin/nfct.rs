@@ -47,9 +47,16 @@ async fn main(_spawner: Spawner) {
     ];
     let mut selected: &[u8] = cc;
 
+    // After a HLTA before RATS or an S(DESELECT) the card waits in HALT for a WUPA.
+    let mut halted = false;
     loop {
         info!("activating");
-        nfc.activate().await;
+        if halted {
+            nfc.activate_from_halt().await;
+        } else {
+            nfc.activate().await;
+        }
+        halted = false;
         info!("activated!");
 
         let mut nfc = IsoDep::new(iso14443_3::Logger(&mut nfc));
@@ -57,6 +64,11 @@ async fn main(_spawner: Spawner) {
         loop {
             let n = match nfc.receive(&mut buf).await {
                 Ok(n) => n,
+                Err(iso14443_4::Error::Deselected | iso14443_4::Error::Halted) => {
+                    info!("halted");
+                    halted = true;
+                    break;
+                }
                 Err(e) => {
                     error!("rx error {}", e);
                     break;
@@ -219,6 +231,8 @@ mod iso14443_4 {
     #[derive(defmt::Format)]
     pub enum Error<T> {
         Deselected,
+        /// HLTA before RATS.
+        Halted,
         Protocol,
         Lower(T),
     }
@@ -235,6 +249,9 @@ mod iso14443_4 {
         /// Block count spin bit: 0 or 1
         block_num: u8,
 
+        /// true once RATS was answered: a HLTA is then ignored.
+        rats: bool,
+
         /// true if deselected. This is permanent, you must create another IsoDep
         /// instance if we get selected again.
         deselected: bool,
@@ -249,6 +266,7 @@ mod iso14443_4 {
             Self {
                 nfc,
                 block_num: 1,
+                rats: false,
                 deselected: false,
                 resp: [0u8; 256],
                 resp_len: 0,
@@ -287,8 +305,16 @@ mod iso14443_4 {
                             self.nfc.transmit(resp).await.map_err(Error::Lower)?;
                         }
                     }
+                    0x50 if n == 2 && temp[1] == 0x00 => {
+                        if !self.rats {
+                            info!("Got HLTA before RATS");
+                            return Err(Error::Halted);
+                        }
+                        info!("Got HLTA after RATS, ignoring");
+                    }
                     0xe0 => {
                         info!("Got RATS, tx'ing ATS");
+                        self.rats = true;
                         let resp = &[0x06, 0x77, 0x77, 0x81, 0x02, 0x80];
                         self.nfc.transmit(resp).await.map_err(Error::Lower)?;
                     }

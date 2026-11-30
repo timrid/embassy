@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - changed: USB: the `usbhs` driver makes a high-speed device. It needs the `high-speed` feature of embassy-usb; without it `embassy_usb::Builder::new` panics.
 - fixed: clear inherited GPIO wake sources in `init()` so unhandled pins do not block async GPIO PORT interrupts.
+- added: `nfct::NfcT::activate_from_halt()`: waits for the next select after the reader halted the card in the same field (HLTA before RATS, or an answered S(DESELECT)); the card answers only WUPA, as ISO/IEC 14443-3/-4 asks. `activate()` there waits for a new field, so the card stayed unreachable until a field reset.
 - added: support for nrf54lm20b (`nrf54lm20b-app-s` feature). It shares the nrf54lm20a drivers and additionally has the `AXONS` interrupt.
 
 - added: nRF54L (secure): `config.grtc_reset_interrupts` clears GRTC compare interrupt enables and events at init, so compare interrupts left by the previous firmware (the GRTC survives a soft reset) cannot fire forever.

@@ -6,6 +6,36 @@
 //!
 //! Higher layers such as ISO14443-4 aka ISO-DEP and ISO7816 must be handled on top
 //! in software.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use embassy_nrf::nfct::{Error, NfcT};
+//!
+//! async fn run(nfc: &mut NfcT<'_>) -> ! {
+//!     let mut buf = [0u8; 256];
+//!     let mut halted = false;
+//!     loop {
+//!         if halted {
+//!             nfc.activate_from_halt().await;
+//!         } else {
+//!             nfc.activate().await;
+//!         }
+//!         halted = false;
+//!         loop {
+//!             let n = match nfc.receive(&mut buf).await {
+//!                 Ok(n) => n,
+//!                 Err(Error::Deactivated) => break,
+//!                 Err(_) => continue,
+//!             };
+//!             // The protocol layer (e.g. ISO-DEP) handles `buf[..n]` and answers with
+//!             // `nfc.transmit(..)`. When the reader halted the card (a HLTA before RATS,
+//!             // or an `S(DESELECT)` after its answer), it ends the session:
+//!             // `halted = true; break;`
+//!         }
+//!     }
+//! }
+//! ```
 
 #![macro_use]
 
@@ -229,6 +259,9 @@ impl<'d> NfcT<'d> {
     ///
     /// When this returns, we have successfully been selected as a card. You must then
     /// loop calling [`receive`](Self::receive) and responding with [`transmit`](Self::transmit).
+    ///
+    /// This starts from a field that comes on. When the reader halts the card while its field
+    /// stays on, use [`activate_from_halt`](Self::activate_from_halt) instead.
     pub async fn activate(&mut self) {
         let r = pac::NFCT;
         loop {
@@ -236,17 +269,7 @@ impl<'d> NfcT<'d> {
             r.events_fielddetected().write_value(0);
             r.tasks_sense().write_value(1);
 
-            // enable autocoll
-            #[cfg(not(feature = "nrf52832"))]
-            r.autocolresconfig().write(|w| w.0 = 0b10);
-
-            // framedelaymax=4096 is needed to make it work with phones from
-            // a certain company named after some fruit.
-            r.framedelaymin().write(|w| w.set_framedelaymin(1152));
-            r.framedelaymax().write(|w| w.set_framedelaymax(4096));
-            r.framedelaymode().write(|w| {
-                w.set_framedelaymode(vals::Framedelaymode::WindowGrid);
-            });
+            start_anticollision();
 
             info!("waiting for field");
             poll_fn(|cx| {
@@ -270,43 +293,51 @@ impl<'d> NfcT<'d> {
             r.events_selected().write_value(0);
             r.tasks_activate().write_value(1);
 
-            trace!("Waiting to be selected");
-            poll_fn(|cx| {
-                let r = pac::NFCT;
-
-                WAKER.register(cx.waker());
-
-                if r.events_selected().read() != 0 || r.events_fieldlost().read() != 0 {
-                    return Poll::Ready(());
-                }
-
-                r.inten().write(|w| {
-                    w.set_selected(true);
-                    w.set_fieldlost(true);
-                });
-                Poll::Pending
-            })
-            .await;
-            if r.events_fieldlost().read() != 0 {
+            if !wait_selected().await {
                 continue;
             }
-
-            // disable autocoll
-            #[cfg(not(feature = "nrf52832"))]
-            r.autocolresconfig().write(|w| w.0 = 0b11u32);
-
-            // once anticoll is done, set framedelaymax to the maximum possible.
-            // this gives the firmware as much time as possible to reply.
-            // higher layer still has to reply faster than the FWT it specifies in the iso14443-4 ATS,
-            // but that's not our concern.
-            //
-            // nrf52832 field is 16bit instead of 20bit. this seems to force a too short timeout, maybe it's a SVD bug?
-            #[cfg(not(feature = "nrf52832"))]
-            r.framedelaymax().write(|w| w.set_framedelaymax(0xF_FFFF));
-            #[cfg(feature = "nrf52832")]
-            r.framedelaymax().write(|w| w.set_framedelaymax(0xFFFF));
-
+            finish_anticollision();
             return;
+        }
+    }
+
+    /// Wait for the next select after the reader halted the card, while its field stays on.
+    ///
+    /// Call this instead of [`activate`](Self::activate) after a HLTA before RATS, or after an
+    /// ISO14443-4 `S(DESELECT)` answered with [`transmit`](Self::transmit). The card then answers
+    /// only WUPA, as ISO14443-3 asks; a field reset returns it to IDLE.
+    ///
+    /// Only call this after a select: it switches the still activated NFCT back to the
+    /// anticollision (`TASKS_GOSLEEP`) instead of waiting for the field to come on.
+    pub async fn activate_from_halt(&mut self) {
+        let r = pac::NFCT;
+        let mut halt = true;
+        loop {
+            if r.events_fieldlost().read() != 0 {
+                // A field reset (or a spurious loss) ends the HALT state. Cleared before the
+                // FIELDPRESENT read, so that a loss after that read ends the wait below.
+                r.events_fieldlost().write_value(0);
+                halt = false;
+            }
+            if !r.fieldpresent().read().fieldpresent() {
+                return self.activate().await;
+            }
+
+            start_anticollision();
+
+            r.events_selected().write_value(0);
+            if halt {
+                r.tasks_gosleep().write_value(1);
+            } else {
+                // The field is back already: SENSE would wait for a FIELDDETECTED that does
+                // not come.
+                r.tasks_goidle().write_value(1);
+            }
+
+            if wait_selected().await {
+                finish_anticollision();
+                return;
+            }
         }
     }
 
@@ -447,6 +478,66 @@ impl<'d> NfcT<'d> {
         buf[..n].copy_from_slice(&self.rx_buf[..n]);
         Ok(n)
     }
+}
+
+
+/// Enables the automatic collision resolution, with the frame delays it needs.
+fn start_anticollision() {
+    let r = pac::NFCT;
+
+    // enable autocoll
+    #[cfg(not(feature = "nrf52832"))]
+    r.autocolresconfig().write(|w| w.0 = 0b10);
+
+    // framedelaymax=4096 is needed to make it work with phones from
+    // a certain company named after some fruit.
+    r.framedelaymin().write(|w| w.set_framedelaymin(1152));
+    r.framedelaymax().write(|w| w.set_framedelaymax(4096));
+    r.framedelaymode().write(|w| {
+        w.set_framedelaymode(vals::Framedelaymode::WindowGrid);
+    });
+}
+
+/// Waits for the select: `true` when selected, `false` when the field was lost.
+async fn wait_selected() -> bool {
+    trace!("Waiting to be selected");
+    poll_fn(|cx| {
+        let r = pac::NFCT;
+
+        WAKER.register(cx.waker());
+
+        if r.events_selected().read() != 0 || r.events_fieldlost().read() != 0 {
+            return Poll::Ready(());
+        }
+
+        r.inten().write(|w| {
+            w.set_selected(true);
+            w.set_fieldlost(true);
+        });
+        Poll::Pending
+    })
+    .await;
+    pac::NFCT.events_fieldlost().read() == 0
+}
+
+/// Hands the frames after the select to the application.
+fn finish_anticollision() {
+    let r = pac::NFCT;
+
+    // disable autocoll
+    #[cfg(not(feature = "nrf52832"))]
+    r.autocolresconfig().write(|w| w.0 = 0b11u32);
+
+    // once anticoll is done, set framedelaymax to the maximum possible.
+    // this gives the firmware as much time as possible to reply.
+    // higher layer still has to reply faster than the FWT it specifies in the iso14443-4 ATS,
+    // but that's not our concern.
+    //
+    // nrf52832 field is 16bit instead of 20bit. this seems to force a too short timeout, maybe it's a SVD bug?
+    #[cfg(not(feature = "nrf52832"))]
+    r.framedelaymax().write(|w| w.set_framedelaymax(0xF_FFFF));
+    #[cfg(feature = "nrf52832")]
+    r.framedelaymax().write(|w| w.set_framedelaymax(0xFFFF));
 }
 
 /// Wake the system if there if an NFC field close to the antenna
